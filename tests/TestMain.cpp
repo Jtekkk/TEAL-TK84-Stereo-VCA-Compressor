@@ -1128,6 +1128,110 @@ static void testFastAttackSmoke()
 }
 
 // ============================================================================
+// 17. Oversized block — host delivers more than prepareToPlay's samplesPerBlock.
+//     Regression for the maxBlock-slice heap-overrun fix. Runs one giant block
+//     (4x the prepared size) in every OS mode and requires finite output that
+//     matches a chunked-through reference (processing must be block-invariant).
+// ============================================================================
+static void testOversizedBlock()
+{
+    for (int osChoice = 0; osChoice <= 2; ++osChoice)
+    {
+        const int big = kBlock * 4 + 37; // deliberately not a multiple of kBlock
+
+        // Reference: same input processed in normal kBlock slices.
+        TK84AudioProcessor ref;
+        ref.setPlayConfigDetails(2, 2, kSR, kBlock);
+        ref.prepareToPlay(kSR, kBlock);
+        setChoiceParam(ref, P::oversampling, osChoice);
+        setChoiceParam(ref, P::threshold, 8); // -24 dBFS -> real GR
+        juce::Random rng(0x0DDBA11 + osChoice);
+        std::vector<float> inL = makeNoise(rng, 0.4, big);
+        std::vector<float> inR = makeNoise(rng, 0.4, big);
+        std::vector<float> refL, refR;
+        runProcessor(ref, inL, inR, refL, refR);
+
+        // One oversized processBlock call through a freshly-prepared processor.
+        TK84AudioProcessor proc;
+        proc.setPlayConfigDetails(2, 2, kSR, kBlock);
+        proc.prepareToPlay(kSR, kBlock);
+        setChoiceParam(proc, P::oversampling, osChoice);
+        setChoiceParam(proc, P::threshold, 8);
+
+        juce::AudioBuffer<float> buf(2, big);
+        for (int i = 0; i < big; ++i)
+        {
+            buf.setSample(0, i, inL[(size_t) i]);
+            buf.setSample(1, i, inR[(size_t) i]);
+        }
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi); // must not overrun any maxBlock scratch
+
+        std::vector<float> outL((size_t) big), outR((size_t) big);
+        for (int i = 0; i < big; ++i) { outL[(size_t) i] = buf.getSample(0, i);
+                                        outR[(size_t) i] = buf.getSample(1, i); }
+
+        const std::string tag = "oversized block OS " + std::to_string(osChoice);
+        CHECK_FINITE(tag + " output L", outL);
+        CHECK_FINITE(tag + " output R", outR);
+
+        double maxDiff = 0.0;
+        for (int i = 0; i < big; ++i)
+            maxDiff = std::max(maxDiff, std::abs((double) outL[(size_t) i]
+                                                 - (double) refL[(size_t) i]));
+        CHECK_NEAR(tag + " matches chunked reference", maxDiff, 0.0, 1.0e-4);
+    }
+}
+
+// ============================================================================
+// 18. NaN/Inf recovery — a poisoned input block must not permanently latch the
+//     envelope followers. Regression for the input-sanitize fix.
+// ============================================================================
+static void testNanRecovery()
+{
+    TK84AudioProcessor proc;
+    proc.setPlayConfigDetails(2, 2, kSR, kBlock);
+    proc.prepareToPlay(kSR, kBlock);
+    setChoiceParam(proc, P::threshold, 8); // -24 dBFS
+    juce::MidiBuffer midi;
+
+    // One block containing NaN and Inf samples.
+    juce::AudioBuffer<float> bad(2, kBlock);
+    juce::Random rng(0xBADF00D);
+    for (int i = 0; i < kBlock; ++i)
+    {
+        float v = (float) (0.3 * (rng.nextDouble() * 2.0 - 1.0));
+        if (i % 32 == 0)  v = std::numeric_limits<float>::quiet_NaN();
+        if (i % 32 == 16) v = std::numeric_limits<float>::infinity();
+        bad.setSample(0, i, v);
+        bad.setSample(1, i, v);
+    }
+    proc.processBlock(bad, midi);
+
+    // The plugin must recover: subsequent clean blocks produce finite output
+    // and a real signal (not stuck at zero / NaN).
+    double energyAfter = 0.0;
+    for (int b = 0; b < 40; ++b)
+    {
+        juce::AudioBuffer<float> good(2, kBlock);
+        for (int i = 0; i < kBlock; ++i)
+        {
+            const float v = (float) (0.3 * (rng.nextDouble() * 2.0 - 1.0));
+            good.setSample(0, i, v);
+            good.setSample(1, i, v);
+        }
+        proc.processBlock(good, midi);
+        std::vector<float> o((size_t) kBlock);
+        for (int i = 0; i < kBlock; ++i) o[(size_t) i] = good.getSample(0, i);
+        CHECK_FINITE("post-NaN block output", o);
+        if (b >= 30)
+            for (int i = 0; i < kBlock; ++i)
+                energyAfter += (double) good.getSample(0, i) * good.getSample(0, i);
+    }
+    CHECK("plugin passes real signal after NaN input (not silenced)", energyAfter > 1.0e-3);
+}
+
+// ============================================================================
 // main
 // ============================================================================
 struct NamedTest
@@ -1160,6 +1264,8 @@ int main()
         { "14. State roundtrip / presets / A-B", &testStateRoundtrip },
         { "15. Sidechain HPF",                   &testSidechainHpf },
         { "16. Fast-attack SC oversampling",     &testFastAttackSmoke },
+        { "17. Oversized host block",            &testOversizedBlock },
+        { "18. NaN/Inf input recovery",          &testNanRecovery },
     };
 
     for (const auto& t : tests)

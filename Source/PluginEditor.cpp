@@ -364,7 +364,7 @@ void TK84AudioProcessorEditor::paint(juce::Graphics& g)
             f.setExtraKerningFactor(0.1f);
             g.setFont(f);
             g.setColour(LNF::cream().withAlpha(0.28f));
-            g.drawText("ALT — SIDECHAIN / CALIBRATION / METERING OPTIONS",
+            g.drawText("ALT - SIDECHAIN / CALIBRATION / METERING OPTIONS",
                        R(kAltX0, kStripY + 6.0f, 500, 66).toNearestInt(),
                        juce::Justification::centredLeft, false);
         }

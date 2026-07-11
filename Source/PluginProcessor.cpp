@@ -123,8 +123,8 @@ void TK84AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     juce::ScopedNoDenormals noDenormals;
 
     const int numSamples = buffer.getNumSamples();
-    if (numSamples == 0 || buffer.getNumChannels() < 2)
-        return;
+    if (numSamples == 0 || buffer.getNumChannels() < 2 || maxBlock == 0)
+        return; // maxBlock == 0 => processBlock before prepareToPlay: bail.
 
     updateOversampling((int) pOversampling->load(), false);
 
@@ -149,13 +149,20 @@ void TK84AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     grBallistics.setPeakHoldEnabled(pGrPeakHold->load() > 0.5f);
     vuBallistics.setReferenceDbFS(P::vuRefDbFS((int) pVuRef->load()));
 
-    // Pristine dry tap for the hard bypass (pre-trim: true hard bypass).
+    // Sanitize non-finite input: a single NaN/Inf from an upstream plugin would
+    // otherwise latch every envelope follower (x>env comparisons all fail) and
+    // silence the plugin permanently. Replace non-finite samples with 0.
     for (int ch = 0; ch < 2; ++ch)
-        dryBuffer.copyFrom(ch, 0, buffer, ch, 0, numSamples);
+    {
+        auto* d = buffer.getWritePointer(ch);
+        for (int i = 0; i < numSamples; ++i)
+            if (! std::isfinite(d[i]))
+                d[i] = 0.0f;
+    }
 
-    // Input trim feeds both the VCA path and the sidechain (spec §2).
     const float trimGain = juce::Decibels::decibelsToGain(P::inputTrimDb((int) pInputTrim->load()));
-    buffer.applyGain(0, numSamples, trimGain);
+    const float outGain  = juce::Decibels::decibelsToGain(P::outputDb((int) pOutput->load()));
+    bypassMix.setTargetValue(pBypass->load() > 0.5f ? 1.0f : 0.0f);
 
     auto processCore = [this] (float* l, float* r, int n)
     {
@@ -169,47 +176,66 @@ void TK84AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         grBallistics.process(grDb.getData(), n);
     };
 
-    if (auto* os = currentOversampler())
+    // Program defensively: hosts may deliver blocks larger than the
+    // samplesPerBlock hint, but every scratch buffer / oversampler is sized to
+    // maxBlock. Process in maxBlock-sized slices so nothing overruns.
+    for (int offset = 0; offset < numSamples; offset += maxBlock)
     {
-        juce::dsp::AudioBlock<float> block(buffer.getArrayOfWritePointers(), 2, (size_t) numSamples);
-        auto osBlock = os->processSamplesUp(block);
-        processCore(osBlock.getChannelPointer(0), osBlock.getChannelPointer(1),
-                    (int) osBlock.getNumSamples());
-        os->processSamplesDown(block);
-    }
-    else
-    {
-        processCore(buffer.getWritePointer(0), buffer.getWritePointer(1), numSamples);
-    }
+        const int n = juce::jmin(maxBlock, numSamples - offset);
 
-    // Clean stepped make-up gain, end of chain (spec §3.7).
-    const float outGain = juce::Decibels::decibelsToGain(P::outputDb((int) pOutput->load()));
-    buffer.applyGain(0, numSamples, outGain);
+        float* sliceL = buffer.getWritePointer(0) + offset;
+        float* sliceR = buffer.getWritePointer(1) + offset;
 
-    // VU + peak LEDs monitor the post-output working point (spec §4.2).
-    vuBallistics.process(buffer.getReadPointer(0), buffer.getReadPointer(1), numSamples);
+        // Pristine dry tap for the hard bypass (pre-trim: true hard bypass).
+        juce::FloatVectorOperations::copy(dryBuffer.getWritePointer(0), sliceL, n);
+        juce::FloatVectorOperations::copy(dryBuffer.getWritePointer(1), sliceR, n);
 
-    // Hard bypass: latency-matched dry path, 10 ms equal-power crossfade.
-    bypassMix.setTargetValue(pBypass->load() > 0.5f ? 1.0f : 0.0f);
-    auto* outL = buffer.getWritePointer(0);
-    auto* outR = buffer.getWritePointer(1);
-    const auto* dryL = dryBuffer.getReadPointer(0);
-    const auto* dryR = dryBuffer.getReadPointer(1);
+        // Input trim feeds both the VCA path and the sidechain (spec §2).
+        juce::FloatVectorOperations::multiply(sliceL, trimGain, n);
+        juce::FloatVectorOperations::multiply(sliceR, trimGain, n);
 
-    for (int i = 0; i < numSamples; ++i)
-    {
-        dryDelay.pushSample(0, dryL[i]);
-        dryDelay.pushSample(1, dryR[i]);
-        const float delayedL = dryDelay.popSample(0);
-        const float delayedR = dryDelay.popSample(1);
-
-        const float m = bypassMix.getNextValue();
-        if (m > 0.0f)
+        if (auto* os = currentOversampler())
         {
-            const float wetG = std::cos(m * juce::MathConstants<float>::halfPi);
-            const float dryG = std::sin(m * juce::MathConstants<float>::halfPi);
-            outL[i] = outL[i] * wetG + delayedL * dryG;
-            outR[i] = outR[i] * wetG + delayedR * dryG;
+            float* chans[2] = { sliceL, sliceR };
+            juce::dsp::AudioBlock<float> block(chans, 2, (size_t) n);
+            auto osBlock = os->processSamplesUp(block);
+            processCore(osBlock.getChannelPointer(0), osBlock.getChannelPointer(1),
+                        (int) osBlock.getNumSamples());
+            os->processSamplesDown(block);
+        }
+        else
+        {
+            processCore(sliceL, sliceR, n);
+        }
+
+        // Clean stepped make-up gain, end of chain (spec §3.7).
+        juce::FloatVectorOperations::multiply(sliceL, outGain, n);
+        juce::FloatVectorOperations::multiply(sliceR, outGain, n);
+
+        // VU + peak LEDs monitor the post-output working point (spec §4.2).
+        vuBallistics.process(sliceL, sliceR, n);
+
+        // Hard bypass: latency-matched dry path, 10 ms crossfade. Wet and dry
+        // are the same coherent program (differing only by gain), so a
+        // complementary-linear fade is click-free without the +3 dB midpoint
+        // swell an equal-power law would add; m == 1 is bit-exact dry.
+        const auto* dryL = dryBuffer.getReadPointer(0);
+        const auto* dryR = dryBuffer.getReadPointer(1);
+
+        for (int i = 0; i < n; ++i)
+        {
+            dryDelay.pushSample(0, dryL[i]);
+            dryDelay.pushSample(1, dryR[i]);
+            const float delayedL = dryDelay.popSample(0);
+            const float delayedR = dryDelay.popSample(1);
+
+            const float m = bypassMix.getNextValue();
+            if (m > 0.0f)
+            {
+                const float wetG = 1.0f - m;
+                sliceL[i] = sliceL[i] * wetG + delayedL * m;
+                sliceR[i] = sliceR[i] * wetG + delayedR * m;
+            }
         }
     }
 

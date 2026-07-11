@@ -191,6 +191,11 @@ struct PresetManager::Impl
     int activeSlot = 0;                 // 0 = A, 1 = B
     std::array<juce::ValueTree, 2> slots; // A/B captures; invalid until captured
 
+    // Guards lastPreset/activeSlot/slots against the message thread (editor
+    // timer, A/B clicks) racing the host's get/setStateInformation thread.
+    // Never taken on the audio thread. Acquired before the APVTS lock only.
+    juce::CriticalSection slotLock;
+
     explicit Impl (juce::AudioProcessorValueTreeState& s) : apvts (s) {}
 
     juce::Identifier paramsType() const { return apvts.state.getType(); } // "TK84"
@@ -248,11 +253,13 @@ void PresetManager::applyFactoryPreset (int index)
     const auto& bank = factoryBank();
     const int i = juce::jlimit (0, (int) bank.size() - 1, index); // clamp out-of-range
     impl->apply (bank[(size_t) i].values);
+    const juce::ScopedLock sl (impl->slotLock);
     impl->lastPreset = i;
 }
 
 int PresetManager::getLastAppliedFactoryPreset() const
 {
+    const juce::ScopedLock sl (impl->slotLock);
     return impl->lastPreset;
 }
 
@@ -260,11 +267,14 @@ int PresetManager::getLastAppliedFactoryPreset() const
 // A/B compare
 int PresetManager::getActiveSlot() const
 {
+    const juce::ScopedLock sl (impl->slotLock);
     return impl->activeSlot;
 }
 
 void PresetManager::setActiveSlot (int slot)
 {
+    const juce::ScopedLock sl (impl->slotLock);
+
     const int newSlot = juce::jlimit (0, 1, slot);
     if (newSlot == impl->activeSlot)
         return; // no-op
@@ -283,6 +293,7 @@ void PresetManager::setActiveSlot (int slot)
 
 void PresetManager::copyActiveToOther()
 {
+    const juce::ScopedLock sl (impl->slotLock);
     impl->slots[(size_t) (1 - impl->activeSlot)] = impl->apvts.copyState();
 }
 
@@ -337,6 +348,8 @@ bool PresetManager::loadFromFile (const juce::File& file)
 //   </TK84State>
 void PresetManager::writeFullState (juce::MemoryBlock& dest) const
 {
+    const juce::ScopedLock sl (impl->slotLock);
+
     juce::ValueTree root (kStateRootTag);
     root.setProperty (kVersionAttr, kStateVersion, nullptr);
     root.setProperty (kActiveSlotAttr, impl->activeSlot, nullptr);
@@ -382,6 +395,8 @@ void PresetManager::readFullState (const void* data, int sizeInBytes)
 
     if (! xml->hasTagName (kStateRootTag))
         return; // unknown root — ignore
+
+    const juce::ScopedLock sl (impl->slotLock);
 
     impl->activeSlot = juce::jlimit (0, 1, xml->getIntAttribute (kActiveSlotAttr, 0));
     impl->lastPreset = juce::jlimit (0, (int) factoryBank().size() - 1,
