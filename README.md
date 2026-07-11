@@ -39,8 +39,9 @@ cmake -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x64.cmake \
       -DTK84_JUCE_DIR=/path/to/JUCE7
 ninja -C build-win
-makensis -DARTEFACTS=build-win/TK84_artefacts/Release \
-         -DOUTFILE=dist/TEAL-TK84-Setup-1.0.0.exe installer/tk84.nsi
+# NOTE: makensis resolves paths relative to the .nsi script — pass absolute paths
+makensis "-DARTEFACTS=$PWD/build-win/TK84_artefacts/Release" \
+         "-DOUTFILE=$PWD/dist/TEAL-TK84-Setup-1.0.0.exe" installer/tk84.nsi
 ```
 
 ## Format / scope notes vs. the spec

@@ -54,13 +54,13 @@ FunctionEnd
 
 Section "TK84 VST3 plug-in (required)" SEC_VST3
   SectionIn RO
-  SetOutPath "$COMMONFILES64\VST3\TEAL TK84.vst3"
-  File /r "${ARTEFACTS}\VST3\TEAL TK84.vst3\*.*"
+  SetOutPath "$COMMONFILES64\VST3"
+  File /r "${ARTEFACTS}/VST3/TEAL TK84.vst3"
 SectionEnd
 
 Section "TK84 Standalone application" SEC_APP
   SetOutPath "$INSTDIR"
-  File "${ARTEFACTS}\Standalone\TEAL TK84.exe"
+  File "${ARTEFACTS}/Standalone/TEAL TK84.exe"
   CreateDirectory "$SMPROGRAMS\TEAL"
   CreateShortCut "$SMPROGRAMS\TEAL\TEAL TK84.lnk" "$INSTDIR\TEAL TK84.exe"
 SectionEnd
